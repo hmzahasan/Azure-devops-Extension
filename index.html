@@ -1,0 +1,397 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="UTF-8" />
+    <title>Work Item Exporter</title>
+
+    <!-- CSP -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="
+        default-src 'self' https://*.visualstudio.com https://dev.azure.com https://unpkg.com https://cdnjs.cloudflare.com https://cdn.vsassets.io https://vsassets.azureedge.net;
+        img-src * data: blob:;
+        script-src 'unsafe-inline' 'unsafe-eval' 'self' https://unpkg.com https://cdnjs.cloudflare.com https://dev.azure.com https://*.visualstudio.com https://cdn.vsassets.io https://vsassets.azureedge.net;
+        style-src 'unsafe-inline' 'self' https://unpkg.com https://cdnjs.cloudflare.com https://dev.azure.com https://*.visualstudio.com https://cdn.vsassets.io https://vsassets.azureedge.net;
+        connect-src * blob:;
+        font-src * data:;
+      "
+    />
+
+    <style>
+      :root {
+        --bg: #fff;
+        --muted: #f5f7fb;
+        --border: #e3e7ef;
+        --primary: #0078d4;
+      }
+      body {
+        font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+        padding: 16px;
+        background: var(--bg);
+      }
+      h2 {
+        margin: 0 0 8px;
+      }
+      .row {
+        display: flex;
+        gap: 10px;
+        align-items: center;
+        margin: 6px 0 10px;
+      }
+      .btn {
+        padding: 10px 14px;
+        border: none;
+        border-radius: 8px;
+        cursor: pointer;
+        font-weight: 600;
+      }
+      .btn-primary {
+        background: var(--primary);
+        color: #fff;
+      }
+      .btn:disabled {
+        opacity: 0.6;
+        cursor: not-allowed;
+      }
+      .log {
+        margin-top: 12px;
+        background: var(--muted);
+        border: 1px solid var(--border);
+        padding: 10px;
+        border-radius: 8px;
+        height: 260px;
+        overflow: auto;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 12px;
+        white-space: pre-wrap;
+      }
+      label {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 13px;
+      }
+    </style>
+  </head>
+
+  <body>
+    <h2>Work Item Exporter</h2>
+    <p>Exports the current work item and its linked items into a structured ZIP folder.</p>
+
+    <div class="row">
+      <button id="exportBtn" class="btn btn-primary">Export Now</button>
+      <span id="status"></span>
+    </div>
+
+    <div class="row">
+      <label>
+        <input type="checkbox" id="includeLinkedAttachments" checked />
+        Include attachments of linked items
+      </label>
+    </div>
+
+    <div class="log" id="log"></div>
+
+    <!-- SDK & libraries -->
+    <script src="lib/VSS.SDK.min.js"></script>
+    <script src="lib/jszip.min.js"></script>
+    <script src="lib/exceljs.min.js"></script>
+    <script src="lib/FileSaver.min.js"></script>
+
+    <script>
+      const logEl = document.getElementById("log");
+      const statusEl = document.getElementById("status");
+      const exportBtn = document.getElementById("exportBtn");
+
+      function log(msg, data) {
+        const t = new Date().toLocaleTimeString();
+        logEl.textContent += `[${t}] ${msg}\n`;
+        if (data !== undefined) {
+          try {
+            // pretty print small objects, otherwise show truncated
+            const s = typeof data === "string" ? data : JSON.stringify(data, null, 2);
+            logEl.textContent += s + "\n";
+          } catch {
+            logEl.textContent += String(data) + "\n";
+          }
+        }
+        logEl.scrollTop = logEl.scrollHeight;
+        console.log(msg, data);
+      }
+
+      function setBusy(b) {
+        exportBtn.disabled = b;
+        statusEl.textContent = b ? "Working…" : "";
+      }
+
+      // ---------- Initialize VSS SDK ----------
+      (function initVss() {
+        VSS.init({
+          explicitNotifyLoaded: true,
+          usePlatformScripts: true
+        });
+
+        VSS.ready(() => {
+          log("VSS SDK ready!");
+          const commandId = "hmza-Hasan.work-item-exporter.export-work-items-button";
+          VSS.register(commandId, function () {
+            exportCurrentWorkItem();
+            return { status: "success" };
+          });
+          VSS.notifyLoadSucceeded();
+        });
+      })();
+
+      // ---------- REST helpers ----------
+      async function getAuthHeaders(isJson = true) {
+        const tok = await VSS.getAccessToken();
+        const h = { Authorization: `Bearer ${tok.token}` };
+        if (isJson) h["Content-Type"] = "application/json";
+        return h;
+      }
+
+      function collectionBaseUrl() {
+        // e.g. https://dev.azure.com/{org}/
+        const ctx = VSS.getWebContext();
+        return (ctx.collection?.uri || ctx.host?.uri || "").replace(/\/+$/, "/");
+      }
+
+      function getProjectFromContext() {
+        const ctx = VSS.getWebContext();
+        // fallback to project.id if name not available
+        return (ctx.project && (ctx.project.name || ctx.project.id)) || null;
+      }
+
+      async function azGetJson(pathWithQuery) {
+        const headers = await getAuthHeaders(true);
+        const url = `${collectionBaseUrl()}_apis/${pathWithQuery}`;
+        const res = await fetch(url, { headers });
+        if (!res.ok) throw new Error(`GET ${url} failed: ${res.status}`);
+        return res.json();
+      }
+
+      async function azGetArrayBuffer(absoluteUrl) {
+        const headers = await getAuthHeaders(false);
+        const res = await fetch(absoluteUrl, { headers });
+        if (!res.ok) throw new Error(`GET ${absoluteUrl} failed: ${res.status}`);
+        return res.arrayBuffer();
+      }
+
+      // ---------- Work Item helpers ----------
+      function getCurrentWorkItemId() {
+        return new Promise((resolve, reject) => {
+          try {
+            VSS.require(["TFS/WorkItemTracking/Services"], function (Services) {
+              Services.WorkItemFormService.getService().then(
+                (service) => {
+                  service.getId().then(resolve).catch(reject);
+                },
+                reject
+              );
+            });
+          } catch (e) {
+            reject(e);
+          }
+        });
+      }
+
+      // ---------- Fix: fetch project-scoped custom fields ----------
+      async function getCustomFields() {
+        // Build a project-scoped URL:
+        const project = getProjectFromContext();
+        if (!project) {
+          throw new Error("Cannot determine project from web context.");
+        }
+
+        // collectionBaseUrl() returns like https://dev.azure.com/{org}/
+        // project may be name or id - put it right after collection base.
+        const projectSegment = encodeURIComponent(project);
+        const projectFieldsUrl = `${collectionBaseUrl()}${projectSegment}/_apis/wit/fields?api-version=6.0`;
+
+        log("Fetching project-scoped fields from:", projectFieldsUrl);
+
+        const headers = await getAuthHeaders(true);
+        const res = await fetch(projectFieldsUrl, { headers });
+        if (!res.ok) {
+          // helpful error message
+          const txt = await res.text().catch(() => "");
+          throw new Error(`GET ${projectFieldsUrl} failed: ${res.status} ${txt}`);
+        }
+        const result = await res.json();
+
+        // Log the raw response for debugging
+        log("Raw fields API response (first 10 items):", (result.value || []).slice(0, 10));
+
+        const allFields = result.value || [];
+
+        // Primary filter: isSystemField === false
+        let custom = allFields.filter((f) => f.isSystemField === false);
+
+        // Fallback: if none found by isSystemField, exclude known system prefixes
+        if (!custom.length) {
+          log("No fields detected with isSystemField === false; falling back to prefix exclusion.");
+          custom = allFields.filter((f) => {
+            const rn = (f.referenceName || "").toString();
+            return !rn.startsWith("System.") && !rn.startsWith("Microsoft.");
+          });
+        }
+
+        // Remove any weird empty names and only keep referenceName
+        const customNames = custom
+          .map((f) => f.referenceName)
+          .filter(Boolean);
+
+        log(`Detected ${customNames.length} custom field(s).`);
+        if (customNames.length) {
+          log("Examples:", customNames.slice(0, 10));
+        } else {
+          log("Fields API returned fields but none considered custom by heuristics.");
+        }
+
+        return customNames;
+      }
+
+      // Work item fetch that requests specific fields list
+      async function getWorkItemExpanded(id, fields) {
+        const $fields = encodeURIComponent(fields.join(","));
+        return azGetJson(`wit/workitems/${id}?$expand=relations&$fields=${$fields}&api-version=6.0`);
+      }
+
+      function getAttachmentRelations(wi) {
+        return (wi.relations || []).filter((r) => r.rel === "AttachedFile");
+      }
+
+      function getLinkedWorkItemIds(wi) {
+        const ids = [];
+        (wi.relations || []).forEach((r) => {
+          if (r.rel && r.rel.startsWith("System.LinkTypes.")) {
+            const m = (r.url || "").match(/\/workItems\/(\d+)/i);
+            if (m) ids.push(parseInt(m[1], 10));
+          }
+        });
+        return Array.from(new Set(ids.filter(Boolean)));
+      }
+
+      function workItemsToRows(items, fields) {
+        return (items || []).map((wi) => {
+          const f = wi.fields || {};
+          const row = { Id: wi.id };
+          for (const field of fields) {
+            // friendly column name: last part after dot
+            const name = field.split(".").pop();
+            let value = f[field];
+
+            if (value === undefined) value = "";
+            else if (typeof value === "object") {
+              // normalize identity objects etc.
+              value = value.displayName || value.uniqueName || value.name || JSON.stringify(value);
+            }
+            row[name] = value;
+          }
+          return row;
+        });
+      }
+
+      async function buildWorkbookBuffer(items, fields, title) {
+        const wb = new ExcelJS.Workbook();
+        const ws = wb.addWorksheet(title || "Sheet1");
+        const rows = workItemsToRows(items, fields);
+        if (rows.length) {
+          ws.addRow(Object.keys(rows[0]));
+          rows.forEach((r) => ws.addRow(Object.values(r)));
+        } else {
+          // If no rows, still add headers (field names)
+          const headers = ["Id"].concat(fields.map((f) => f.split(".").pop()));
+          ws.addRow(headers);
+        }
+        return wb.xlsx.writeBuffer();
+      }
+
+      async function addAttachmentsToZip(zip, wi, folderPrefix = "Attachments") {
+        const atts = getAttachmentRelations(wi);
+        if (!atts.length) return;
+        const folder = zip.folder(folderPrefix);
+        for (const rel of atts) {
+          const name = `${wi.id}_${rel.attributes?.name || "file.bin"}`;
+          try {
+            const buf = await azGetArrayBuffer(rel.url);
+            folder.file(name, buf);
+          } catch (e) {
+            log(`Failed to download attachment ${name}: ${e.message}`);
+          }
+        }
+      }
+
+      async function exportWorkItemRecursive(wi, zipFolder, visited, fields) {
+        if (visited.has(wi.id)) return;
+        visited.add(wi.id);
+        const wiFolder = zipFolder.folder(`WorkItem_${wi.id}`);
+        log(`Processing Work Item ${wi.id}`);
+
+        // Excel file for this work item
+        const buf = await buildWorkbookBuffer([wi], fields, `WorkItem-${wi.id}`);
+        wiFolder.file(`WorkItem_${wi.id}.xlsx`, buf);
+
+        await addAttachmentsToZip(wiFolder, wi, "Attachments");
+
+        const linkedIds = getLinkedWorkItemIds(wi);
+        if (linkedIds.length) {
+          const linkedFolder = wiFolder.folder("LinkedItems");
+          for (const lid of linkedIds) {
+            try {
+              const linkedWI = await getWorkItemExpanded(lid, fields);
+              await exportWorkItemRecursive(linkedWI, linkedFolder, visited, fields);
+            } catch (err) {
+              log(`Failed linked WI ${lid}: ${err.message}`);
+            }
+          }
+        }
+      }
+
+      async function exportCurrentWorkItem() {
+        setBusy(true);
+        try {
+          const id = await getCurrentWorkItemId();
+          if (!id) throw new Error("Open a work item first.");
+
+          // Detect custom fields (project-scoped)
+          const customFields = await getCustomFields();
+
+          if (!customFields.length) {
+            // Provide more helpful error rather than bare message
+            throw new Error(
+              "No custom fields found in this project. Possible causes:\n" +
+                "- You are in a project with no custom fields.\n" +
+                "- The extension does not have permission to read fields (check token scopes).\n" +
+                "- The fields API response structure differs; check logs above."
+            );
+          }
+
+          // Fetch main work item with these custom fields
+          const mainWI = await getWorkItemExpanded(id, customFields);
+
+          const zip = new JSZip();
+          const visited = new Set();
+
+          await exportWorkItemRecursive(mainWI, zip, visited, customFields);
+
+          const blob = await zip.generateAsync({ type: "blob" });
+          const filename = `WorkItem_${id}_CustomFields_${new Date()
+            .toISOString()
+            .replace(/[:.]/g, "-")}.zip`;
+
+          saveAs(blob, filename);
+          log(`Export complete: ${filename}`);
+          alert("Export complete with custom fields!");
+        } catch (err) {
+          log(`Error: ${err.message}`);
+          alert(`Export failed: ${err.message}`);
+        } finally {
+          setBusy(false);
+        }
+      }
+
+      exportBtn.addEventListener("click", exportCurrentWorkItem);
+    </script>
+  </body>
+</html>

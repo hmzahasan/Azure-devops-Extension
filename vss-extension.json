@@ -1,0 +1,31 @@
+ {
+  "manifestVersion": 1,
+  "id": "work-item-exporter",
+  "name": "Work Item Exporter",
+  "version": "1.0.3",
+  "publisher": "hmza-Hasan",
+  "targets": [
+    { "id": "Microsoft.VisualStudio.Services" }
+  ],
+  "description": "Export the current work item + linked items to Excel and download attachments as a ZIP.",
+  "categories": ["Azure Boards"],
+  "icons": { "default": "icon.png" },
+  "files": [
+    { "path": ".", "addressable": true }
+  ],
+  "contributions": [
+    {
+      "id": "export-work-items-button",
+      "type": "ms.vss-web.action",
+      "targets": [ "ms.vss-work-web.work-item-toolbar-menu" ],
+      "properties": {
+        "text": "Export Work Item",
+        "title": "Export current work item, linked items & attachments",
+        "icon": "icon.png",
+        "uri": "index.html"
+      }
+    }
+  ],
+  "scopes": [
+  "vso.work"]
+}
